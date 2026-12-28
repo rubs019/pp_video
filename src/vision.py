@@ -150,30 +150,43 @@ def _filtrer_combattants(boites, largeur, hauteur):
         return (b[2] - b[0]) * (b[3] - b[1])
 
     aire_max = max(aire(b) for b in boites)
-    # Qwen3-VL exclut déjà public/arbitre : bande large (5–95 %) pour garder un combattant près du bord.
+    # Qwen3-VL exclut déjà public/arbitre : bande large (5–95 %) et seuil d'aire souple (20 %)
+    # pour conserver un combattant au sol ou plus éloigné de la caméra.
     centraux = [b for b in boites
-                if 50 <= (b[0] + b[2]) / 2 <= 950 and aire(b) >= 0.30 * aire_max]
+                if 50 <= (b[0] + b[2]) / 2 <= 950 and aire(b) >= 0.20 * aire_max]
     candidats = centraux or boites
     return sorted(candidats, key=aire, reverse=True)[:2]  # au plus 2 combattants
 
 
-def _calculer_cadrage(boites, largeur, hauteur):
-    """Spec de cadrage 9:16 : crop serré si les combattants tiennent, sinon zoom arrière + fond flou."""
+def _percentile(valeurs, p):
+    """Percentile linéaire (p dans 0..100) sur une liste non vide."""
+    tri = sorted(valeurs)
+    if len(tri) == 1:
+        return tri[0]
+    pos = (len(tri) - 1) * (p / 100.0)
+    lo = int(pos)
+    hi = min(len(tri) - 1, lo + 1)
+    return tri[lo] + (tri[hi] - tri[lo]) * (pos - lo)
+
+
+def _calculer_cadrage_depuis_span(cx, span, largeur, hauteur):
+    """Spec de cadrage 9:16 depuis (cx, span) en pixels : crop serré si les combattants tiennent,
+    sinon zoom arrière + fond flou (jamais de crop serré sur le vide entre deux combattants écartés)."""
     crop_w = int(round(hauteur * RATIO_VERTICAL)) // 2 * 2  # largeur paire (contrainte yuv420)
-    xs1 = [b[0] / 1000 * largeur for b in boites]
-    xs2 = [b[2] / 1000 * largeur for b in boites]
-    minx, maxx = min(xs1), max(xs2)
-    cx = (minx + maxx) / 2
-    besoin = (maxx - minx) * 1.2  # envergure des combattants + 20 % de marge
-    plafond = 2.2 * crop_w        # au-delà : le fond flou dézoomerait trop -> crop serré recentré
-    if besoin <= crop_w + 1 or besoin > plafond:
-        # Tiennent, OU trop écartés : crop serré 9:16 centré sur leur milieu (sujets lisibles).
-        x = int(max(0, min(cx - crop_w / 2, largeur - crop_w)))
+    besoin = span * 1.25  # envergure des combattants + 25 % de marge (bras/jambes non coupés)
+    if besoin <= crop_w + 1:
+        x = int(max(0, min(round(cx - crop_w / 2), largeur - crop_w))) // 2 * 2
         return {"mode": "crop", "x": x, "w": crop_w, "h": hauteur}
-    # Écartés mais raisonnables -> on élargit à leur envergure puis fond flou pour ramener en 9:16.
-    src_w = int(min(largeur, besoin)) // 2 * 2
-    x0 = int(max(0, min(cx - src_w / 2, largeur - src_w)))
+    # Écartés -> on élargit à leur envergure (bornée à la largeur source) + fond flou pour ramener en 9:16.
+    src_w = int(min(largeur, max(crop_w, round(besoin)))) // 2 * 2
+    x0 = int(max(0, min(round(cx - src_w / 2), largeur - src_w))) // 2 * 2
     return {"mode": "pad", "x": x0, "src_w": src_w, "h": hauteur, "cible_w": crop_w}
+
+
+def _calculer_cadrage(boites, largeur, hauteur):
+    """Spec de cadrage 9:16 pour un ensemble de boîtes (0-1000)."""
+    cx, span = _centre_span(boites, largeur)
+    return _calculer_cadrage_depuis_span(cx, span, largeur, hauteur)
 
 
 def _echantillonner_trajectoire(video_path, debut, fin, n):
@@ -257,12 +270,13 @@ def _construire_expr_pan(t_list, x_list, x_max):
 
 
 def _cadrage_statique(model, processor, config, video_path, debut, fin):
-    """Cadrage figé (comportement historique) : renvoie (cadrage, info, debug) ou (None, raison, None)."""
+    """Cadrage figé : position médiane et envergure P75 sur les frames détectées."""
     points, largeur, hauteur = _echantillonner_trajectoire(video_path, debut, fin, FRAMES_PAR_SEGMENT)
     if not points:
         return None, "frames illisibles", None
-    combattants, total = [], 0
+    total, nb_max_combattants = 0, 0
     t_list, raw_boxes_list, filt_boxes_list = [], [], []
+    cxs, spans = [], []
     try:
         for chemin, t_rel in points:
             boites = _detecter_boites(model, processor, config, chemin)
@@ -271,15 +285,16 @@ def _cadrage_statique(model, processor, config, video_path, debut, fin):
             t_list.append(t_rel)
             raw_boxes_list.append(boites)
             filt_boxes_list.append(filtres)
-            aire = sum((b[2] - b[0]) * (b[3] - b[1]) for b in filtres)
-            aire_ref = sum((b[2] - b[0]) * (b[3] - b[1]) for b in combattants)
-            if (len(filtres), aire) > (len(combattants), aire_ref):
-                combattants = filtres
+            if filtres:
+                cx, span = _centre_span(filtres, largeur)
+                cxs.append(cx)
+                spans.append(span)
+                nb_max_combattants = max(nb_max_combattants, len(filtres))
     finally:
         _supprimer_fichiers([chemin for chemin, _ in points])
-    if not combattants:
+    if not cxs:
         return None, "aucune détection visuelle", None
-    cadrage = _calculer_cadrage(combattants, largeur, hauteur)
+    cadrage = _calculer_cadrage_depuis_span(_percentile(cxs, 50), _percentile(spans, 75), largeur, hauteur)
     debug = {
         "t_list": t_list,
         "raw_boxes": raw_boxes_list,
@@ -287,7 +302,7 @@ def _cadrage_statique(model, processor, config, video_path, debut, fin):
         "largeur": largeur,
         "hauteur": hauteur,
     }
-    return cadrage, f"{total} détection(s), {len(combattants)} combattant(s), cadrage={cadrage['mode']}", debug
+    return cadrage, f"{total} détection(s), {nb_max_combattants} combattant(s), cadrage={cadrage['mode']}", debug
 
 
 def _indices_prefiltre(total, nb_sondes):
@@ -308,7 +323,9 @@ def _indices_prefiltre(total, nb_sondes):
 
 def _cadrage_pan(model, processor, config, video_path, debut, fin):
     """Panoramique fluide : pré-filtre rapide (FRAMES_PAR_SEGMENT frames), puis suivi complet.
-    Renvoie (cadrage, info, debug) ou (None, raison, None). Repli statique si les combattants sont trop écartés."""
+    Renvoie (cadrage, info, debug) ou (None, raison, None).
+    Utilise 'pan' (crop serré glissant) si les combattants tiennent, sinon 'pan_pad' (fenêtre élargie
+    glissante + fond flou) pour ne jamais perdre les combattants quand ils sont écartés."""
     n = max(2, round((fin - debut) / INTERVALLE_SUIVI))
     points, largeur, hauteur = _echantillonner_trajectoire(video_path, debut, fin, n)
     if not points:
@@ -317,7 +334,6 @@ def _cadrage_pan(model, processor, config, video_path, debut, fin):
 
     t_list, cx_raw, spans = [], [], []
     raw_boxes_list, filt_boxes_list = [], []
-    meilleur, meilleur_score = [], (-1, -1)
     try:
         # Phase 1 : pré-filtre sur FRAMES_PAR_SEGMENT sondes pour rejeter vite les faux positifs
         # (walkouts, décisions, public) sans lancer les ~10 inférences VLM du suivi complet.
@@ -343,16 +359,16 @@ def _cadrage_pan(model, processor, config, video_path, debut, fin):
                 cx, span = _centre_span(filtres, largeur)
                 cx_raw.append(cx)
                 spans.append(span)
-                aire = sum((b[2] - b[0]) * (b[3] - b[1]) for b in filtres)
-                if (len(filtres), aire) > meilleur_score:
-                    meilleur_score, meilleur = (len(filtres), aire), filtres
             else:
                 cx_raw.append(None)
                 spans.append(None)
     finally:
         _supprimer_fichiers([chemin for chemin, _ in points])
 
-    if not any(c is not None for c in cx_raw):
+    cxs_ok = [c for c in cx_raw if c is not None]
+    spans_ok = [s for s in spans if s is not None]
+    nb = len(spans_ok)
+    if nb == 0:
         return None, "aucune détection visuelle", None
 
     debug = {
@@ -363,19 +379,39 @@ def _cadrage_pan(model, processor, config, video_path, debut, fin):
         "largeur": largeur,
         "hauteur": hauteur,
     }
-    spans_ok = [s for s in spans if s is not None]
-    fit = sum(1 for s in spans_ok if s * 1.2 <= crop_w) / len(spans_ok)
-    nb = len(spans_ok)
-    if nb >= 2 and fit >= SEUIL_PAN_FIT:
+
+    if nb == 1:
+        cadrage = _calculer_cadrage_depuis_span(cxs_ok[0], spans_ok[0], largeur, hauteur)
+        return cadrage, f"1 keyframe détectée, cadrage={cadrage['mode']}", debug
+
+    fit = sum(1 for s in spans_ok if s * 1.25 <= crop_w) / nb
+    if fit >= SEUIL_PAN_FIT:
+        x_max = max(0, largeur - crop_w)
         cx_liss = _lisser_trajectoire(t_list, _remplir_trous(cx_raw), crop_w)
-        x_list = [int(max(0, min(round(c - crop_w / 2), largeur - crop_w))) for c in cx_liss]
-        expr = _construire_expr_pan(t_list, x_list, largeur - crop_w)
+        x_list = [int(max(0, min(round(c - crop_w / 2), x_max))) // 2 * 2 for c in cx_liss]
+        expr = _construire_expr_pan(t_list, x_list, x_max)
         debug["cx_liss"] = cx_liss
         debug["x_list"] = x_list
         return {"mode": "pan", "w": crop_w, "h": hauteur, "expr": expr}, \
             f"{nb} keyframe(s) suivie(s), cadrage=pan", debug
-    cadrage = _calculer_cadrage(meilleur, largeur, hauteur)  # repli statique (crop/pad)
-    return cadrage, f"trop écartés (fit={fit:.0%}), repli cadrage={cadrage['mode']}", debug
+
+    # Combattants écartés (fréquent en pied-poing / boxe) : fenêtre élargie P75 + suivi panoramique + fond flou.
+    besoin_pan = _percentile(spans_ok, 75) * 1.25
+    src_w = int(min(largeur, max(crop_w, round(besoin_pan)))) // 2 * 2
+    x_max = max(0, largeur - src_w)
+    if x_max < 8:
+        # Envergure quasi pleine largeur 16:9 : aucun débattement pour paner -> pad pleine largeur.
+        full_w = largeur // 2 * 2
+        cadrage = {"mode": "pad", "x": 0, "src_w": full_w, "h": hauteur, "cible_w": crop_w}
+        return cadrage, f"{nb} keyframe(s), pleine largeur ({full_w}px), cadrage=pad", debug
+
+    cx_liss = _lisser_trajectoire(t_list, _remplir_trous(cx_raw), src_w)
+    x_list = [int(max(0, min(round(c - src_w / 2), x_max))) // 2 * 2 for c in cx_liss]
+    expr = _construire_expr_pan(t_list, x_list, x_max)
+    debug["cx_liss"] = cx_liss
+    debug["x_list"] = x_list
+    return {"mode": "pan_pad", "src_w": src_w, "h": hauteur, "cible_w": crop_w, "expr": expr}, \
+        f"{nb} keyframe(s) suivie(s) ({src_w}px), cadrage=pan_pad", debug
 
 
 def verifier_et_cadrer_vision(video_path, candidats):
