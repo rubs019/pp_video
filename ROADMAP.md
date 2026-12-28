@@ -4,7 +4,7 @@ Suivi des améliorations identifiées pour la suite du projet.
 
 ## Priorité haute (qualité des clips)
 
-- [ ] **Corriger le cadrage 9:16 (combattants hors champ ou tronqués)**
+- [x] **Corriger le cadrage 9:16 (combattants hors champ ou tronqués)**
   - **Symptôme** : sur plusieurs clips, les combattants sont absents du cadre (seul l'arbitre ou le vide entre eux apparaît) ou coupés sur les bords.
   - **Causes identifiées dans `src/vision.py` et `src/decoupage.py`** :
     1. Dans `_calculer_cadrage`, quand l'envergure des deux combattants dépasse `plafond = 2.2 * crop_w` (~889 px en 720p), le code bascule en `crop` serré de 404 px centré sur leur milieu → filme le vide/l'arbitre entre les deux.
