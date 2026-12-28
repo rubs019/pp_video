@@ -89,6 +89,14 @@ def _dessiner_cadre_cadrage(frame, cadrage, debug, t_rel):
         x1 = min(w, x0 + crop_w)
         couleur = (255, 40, 220)  # magenta
         etiquette = "9:16 PAN"
+    elif mode == "pan_pad":
+        src_w = cadrage["src_w"]
+        t_list = (debug or {}).get("t_list") or []
+        x_list = (debug or {}).get("x_list") or []
+        x0 = _eval_pan_x(t_rel, t_list, x_list, max(0, w - src_w))
+        x1 = min(w, x0 + src_w)
+        couleur = (0, 185, 255)  # orange/ambre
+        etiquette = "9:16 PAN+BLUR"
     elif mode == "crop":
         x0 = max(0, cadrage["x"])
         x1 = min(w, x0 + cadrage["w"])
@@ -109,7 +117,7 @@ def _dessiner_cadre_cadrage(frame, cadrage, debug, t_rel):
     frame[:] = voile
 
     cv2.rectangle(frame, (x0, 2), (max(x0 + 1, x1 - 1), h - 3), couleur, 3)
-    cv2.rectangle(frame, (x0, h - 34), (min(w, x0 + 148), h - 4), couleur, -1)
+    cv2.rectangle(frame, (x0, h - 34), (min(w, x0 + 162), h - 4), couleur, -1)
     cv2.putText(frame, etiquette, (x0 + 8, h - 12),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.58, (15, 15, 15), 2, cv2.LINE_AA)
 

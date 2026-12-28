@@ -28,7 +28,7 @@ RATIO_VERTICAL = 9 / 16       # Format de sortie vertical (9:16)
 RECADRAGE_DYNAMIQUE = True   # True -> panoramique fluide (suit l'action) ; False -> cadrage statique
 INTERVALLE_SUIVI = 3          # secondes entre keyframes de suivi (clip 30 s -> ~10 keyframes)
 LISSAGE_FENETRE = 3           # taille (impaire) de la moyenne glissante sur la trajectoire cx(t)
-PAN_VITESSE_MAX = 0.20        # vitesse de pano max, en fraction de crop_w par seconde (anti à-coups)
+PAN_VITESSE_MAX = 0.45        # vitesse de pano max, en fraction de largeur de fenêtre par seconde
 SEUIL_PAN_FIT = 0.5           # fraction min de keyframes où l'envergure tient dans le crop pour paner
 
 # --- Étape 4 : enrichissement métadonnées (LLM local Ollama) ---
