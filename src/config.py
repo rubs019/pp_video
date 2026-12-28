@@ -10,7 +10,7 @@ FICHIER_COOKIES = "./cookies.txt"  # Utilisé par yt-dlp s'il existe (authentifi
 DEBUG_VIDEO = False           # True -> génère aussi une vidéo split-screen annotée par clip
 
 # --- Étape 1 : détection audio ---
-PERCENTILE_PIC = 98           # Top (100-X)% des fenêtres = pics candidats (auto-adaptatif à la dynamique)
+PERCENTILE_PIC = 93           # Top (100-X)% des fenêtres = pics candidats (auto-adaptatif à la dynamique)
 MARGE_MIN_DB = 4              # Marge minimale au-dessus du niveau ambiant (anti faux positifs)
 DUREE_HIGHLIGHT = 30          # Durée estimée du clip en secondes
 
