@@ -305,8 +305,24 @@ def _cadrage_statique(model, processor, config, video_path, debut, fin):
     return cadrage, f"{total} détection(s), {nb_max_combattants} combattant(s), cadrage={cadrage['mode']}", debug
 
 
+def _indices_prefiltre(total, nb_sondes):
+    """Choisit nb_sondes indices régulièrement répartis dans [0, total-1] pour le pré-filtrage."""
+    if total <= 0:
+        return []
+    k = max(1, min(nb_sondes, total))
+    if k == total:
+        return list(range(total))
+    indices = []
+    for j in range(k):
+        idx = int(round((j + 1) * (total + 1) / (k + 1))) - 1
+        idx = max(0, min(total - 1, idx))
+        if idx not in indices:
+            indices.append(idx)
+    return indices
+
+
 def _cadrage_pan(model, processor, config, video_path, debut, fin):
-    """Panoramique fluide : détections à intervalles -> trajectoire lissée -> expression x(t).
+    """Panoramique fluide : pré-filtre rapide (FRAMES_PAR_SEGMENT frames), puis suivi complet.
     Renvoie (cadrage, info, debug) ou (None, raison, None).
     Utilise 'pan' (crop serré glissant) si les combattants tiennent, sinon 'pan_pad' (fenêtre élargie
     glissante + fond flou) pour ne jamais perdre les combattants quand ils sont écartés."""
@@ -319,8 +335,22 @@ def _cadrage_pan(model, processor, config, video_path, debut, fin):
     t_list, cx_raw, spans = [], [], []
     raw_boxes_list, filt_boxes_list = [], []
     try:
-        for chemin, t_rel in points:
-            boites = _detecter_boites(model, processor, config, chemin)
+        # Phase 1 : pré-filtre sur FRAMES_PAR_SEGMENT sondes pour rejeter vite les faux positifs
+        # (walkouts, décisions, public) sans lancer les ~10 inférences VLM du suivi complet.
+        sondes = _indices_prefiltre(len(points), FRAMES_PAR_SEGMENT)
+        cache_boites = {}
+        combat_detecte = False
+        for idx in sondes:
+            boites = _detecter_boites(model, processor, config, points[idx][0])
+            cache_boites[idx] = boites
+            if _filtrer_combattants(boites, largeur, hauteur):
+                combat_detecte = True
+        if not combat_detecte:
+            return None, f"aucune détection visuelle (pré-filtre 0/{len(sondes)} frames)", None
+
+        # Phase 2 : suivi complet en réutilisant les sondes déjà inférées (zéro doublon).
+        for idx, (chemin, t_rel) in enumerate(points):
+            boites = cache_boites[idx] if idx in cache_boites else _detecter_boites(model, processor, config, chemin)
             filtres = _filtrer_combattants(boites, largeur, hauteur)
             t_list.append(t_rel)
             raw_boxes_list.append(boites)
