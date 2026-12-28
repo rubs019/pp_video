@@ -1,3 +1,5 @@
+[🇬🇧 English version](functional-documentation.md) | **🇫🇷 Français**
+
 # Documentation fonctionnelle — Machine à highlights
 
 ## 1. Objectif

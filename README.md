@@ -57,8 +57,8 @@ Generated clips, `.txt` captions, and the publishing manifest (`manifeste.csv` /
 
 ## Documentation
 
-- 📘 **[Functional Documentation (FR)](docs/documentation-fonctionnelle.md)** — pipeline behavior, outputs, configuration, and current limits.
-- 🔧 **[Technical Documentation (FR)](docs/documentation-technique.md)** — architecture, algorithms, design decisions, and extension points.
+- 📘 **[Functional Documentation](docs/functional-documentation.md)** — pipeline behavior, outputs, configuration, and current limits.
+- 🔧 **[Technical Documentation](docs/technical-documentation.md)** — architecture, algorithms, design decisions, and extension points.
 
 ## Repository Layout
 

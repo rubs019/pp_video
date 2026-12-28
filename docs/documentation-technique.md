@@ -1,3 +1,5 @@
+[🇬🇧 English version](technical-documentation.md) | **🇫🇷 Français**
+
 # Documentation technique — Machine à highlights
 
 ## 1. Vue d'ensemble
