@@ -24,7 +24,7 @@ def _appeler_ollama(prompt, schema):
         "format": schema,
         "stream": False,
         "think": False,
-        "options": {"temperature": 0.2, "num_ctx": OLLAMA_NUM_CTX},
+        "options": {"temperature": 0.1, "num_ctx": OLLAMA_NUM_CTX},
     }
     reponse = requests.post(OLLAMA_URL, json=charge, timeout=OLLAMA_TIMEOUT)
     if reponse.status_code == 400 and "think" in reponse.text.lower():
@@ -46,17 +46,76 @@ def _extraire_json(texte):
         raise ValueError("Aucun JSON exploitable dans la réponse du LLM.")
 
 
-def _valider_date(valeur):
-    """N'accepte qu'une date AAAA-MM-JJ plausible ; sinon None (jamais l'upload_date)."""
+_MOTS_VIDES_EVENEMENT = {
+    "le", "la", "les", "de", "du", "des", "un", "une", "et", "en", "au", "aux", "sur",
+    "the", "of", "and", "in", "at", "on", "vs", "fight", "night", "combat", "boxe",
+    "boxing", "mma", "main", "event", "card", "live", "full", "resume", "highlights",
+}
+_ORGANISATIONS_CONNUES = {
+    "ufc", "bellator", "pfl", "ksw", "ares", "glory", "dazn", "mvp",
+    "bkfc", "pride", "strikeforce", "oktagon", "cage", "rizin",
+}
+_VALEURS_VIDES = {"", "inconnu", "inconnue", "unknown", "n/a", "na", "none", "null", "aucun", "aucune"}
+
+
+def _normaliser_texte(texte):
+    """Minuscules sans accents pour vérifier l'ancrage dans les métadonnées sources."""
+    return unicodedata.normalize("NFKD", str(texte or "")).encode("ascii", "ignore").decode().lower()
+
+
+def _texte_source(info, inclure_chaine=True):
+    """Concatène et normalise les textes YouTube fournis (jamais upload_date)."""
+    parties = [
+        info.get("title", ""),
+        info.get("description", ""),
+        " ".join(info.get("tags") or []),
+    ]
+    if inclure_chaine:
+        parties.extend([info.get("channel", ""), info.get("uploader", "")])
+    return _normaliser_texte(" ".join(p for p in parties if p))
+
+
+def _nettoyer_champ(valeur):
+    """Nettoie un champ texte renvoyé par le LLM (ramène les faux 'unknown'/'N/A' à '')."""
+    if not isinstance(valeur, str):
+        return ""
+    propre = valeur.strip()
+    return "" if _normaliser_texte(propre) in _VALEURS_VIDES else propre
+
+
+def _valider_date(valeur, texte_source=None):
+    """N'accepte qu'une date AAAA-MM-JJ plausible et ancrée dans le texte source (jamais upload_date)."""
     if not isinstance(valeur, str):
         return None
     m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", valeur.strip())
     if not m:
         return None
     annee, mois, jour = map(int, m.groups())
-    if 1990 <= annee <= 2100 and 1 <= mois <= 12 and 1 <= jour <= 31:
-        return valeur.strip()
-    return None
+    if not (1990 <= annee <= 2100 and 1 <= mois <= 12 and 1 <= jour <= 31):
+        return None
+    # Anti-hallucination : si un texte source est fourni, l'année doit réellement y figurer.
+    if texte_source is not None and not re.search(rf"\b{annee}\b", texte_source):
+        return None
+    return valeur.strip()
+
+
+def _valider_evenement(valeur, texte_source=None):
+    """Valide l'événement contre le texte source pour bloquer les hallucinations (ex. 'UFC' inventé)."""
+    propre = _nettoyer_champ(valeur)
+    if not propre or texte_source is None:
+        return propre
+    tokens = re.findall(r"[a-z0-9]{2,}", _normaliser_texte(propre))
+    if not tokens:
+        return ""
+    # Si une organisation connue est citée (ex. UFC, Bellator...), elle doit apparaître dans la source.
+    orgs = [t for t in tokens if t in _ORGANISATIONS_CONNUES]
+    if orgs and not any(re.search(rf"\b{re.escape(o)}\b", texte_source) for o in orgs):
+        return ""
+    significatifs = [t for t in tokens if t not in _MOTS_VIDES_EVENEMENT]
+    cibles = significatifs or tokens
+    if not any(re.search(rf"\b{re.escape(t)}\b", texte_source) for t in cibles):
+        return ""
+    return propre
 
 
 def _schema_enrichissement():
@@ -108,26 +167,35 @@ def _schema_enrichissement():
 def _construire_prompt_enrichissement(info):
     """Construit le prompt d'extraction à partir des métadonnées YouTube (texte libre)."""
     titre = info.get("title", "")
+    chaine = info.get("channel") or info.get("uploader") or ""
     description = (info.get("description") or "").strip()
-    # On ne garde que le 1er paragraphe éditorial (le reste = liens/boilerplate promo).
-    description = re.split(r"\n\s*\n|Subscribe", description, maxsplit=1)[0].strip()
+    # On garde les 1 à 2 premiers paragraphes éditoriaux (le reste = liens/boilerplate promo).
+    paragraphes = [p.strip() for p in re.split(r"\n\s*\n|Subscribe", description) if p.strip()]
+    extrait = paragraphes[0] if paragraphes else ""
+    if len(paragraphes) > 1 and len(extrait) < 120:
+        extrait = f"{extrait}\n{paragraphes[1]}"
     tags = ", ".join((info.get("tags") or [])[:40])
     plateformes = ", ".join(PLATEFORMES)
     return (
-        "Tu prépares des publications pour des clips de sports de combat (UFC, MMA, boxe). "
+        "Tu prépares des publications pour des clips de sports de combat (MMA, boxe, kickboxing). "
         "À partir des métadonnées YouTube ci-dessous, renvoie UNIQUEMENT un JSON conforme au schéma.\n\n"
         f"TITRE : {titre}\n"
-        f"DESCRIPTION : {description}\n"
+        f"CHAÎNE : {chaine}\n"
+        f"DESCRIPTION : {extrait}\n"
         f"TAGS : {tags}\n\n"
-        "Consignes :\n"
-        "- Identifie combattants, vainqueur, perdant, événement, catégorie de poids et méthode "
-        "de victoire (KO, soumission, décision...).\n"
-        "- date_combat : la date RÉELLE du combat au format AAAA-MM-JJ si déductible du texte ; "
-        "sinon chaîne vide. N'invente pas et n'utilise jamais une date de mise en ligne.\n"
+        "RÈGLES STRICTES ANTI-HALLUCINATION :\n"
+        "- Extrais UNIQUEMENT les faits explicitement présents dans le TITRE, la CHAÎNE, la DESCRIPTION "
+        "ou les TAGS ci-dessus. N'utilise JAMAIS ta mémoire générale et ne devine rien.\n"
+        "- evenement : UNIQUEMENT si un nom d'événement ou d'organisation apparaît dans les métadonnées "
+        "ci-dessus (ne mets JAMAIS 'UFC' si 'UFC' n'est pas écrit). Sinon renvoie \"\".\n"
+        "- date_combat : UNIQUEMENT si une date complète (jour, mois, année) du combat est écrite dans "
+        "le texte ci-dessus (format AAAA-MM-JJ) ; sinon renvoie \"\". Ne devine jamais le jour ou le mois "
+        "et n'utilise jamais une date de mise en ligne.\n"
+        "- categorie_poids, methode, vainqueur, perdant : renvoie \"\" si l'information n'est pas "
+        "clairement indiquée dans le texte.\n"
         f"- Pour CHAQUE plateforme ({plateformes}), rédige une légende accrocheuse en FRANÇAIS (fr) "
-        "ET en ANGLAIS (en), avec des hashtags adaptés. YouTube Shorts = titre + description ; "
-        "les autres = texte court.\n"
-        "- Si une information est absente, laisse une chaîne vide plutôt que d'inventer."
+        "ET en ANGLAIS (en), avec des hashtags adaptés au sport réel (boxe ou MMA selon le texte). "
+        "YouTube Shorts = titre + description ; les autres = texte court."
     )
 
 
@@ -151,12 +219,21 @@ def enrichir_metadonnees(info):
     except Exception as e:
         print(f"    -> Enrichissement indisponible ({e}). Repli métadonnées 'inconnu'.")
         return _repli_metadonnees()
+    texte_complet = _texte_source(info, inclure_chaine=True)
+    texte_sans_chaine = _texte_source(info, inclure_chaine=False)
     meta["_enrichi"] = True
-    meta["date_combat"] = _valider_date(meta.get("date_combat"))
+    meta["date_combat"] = _valider_date(meta.get("date_combat"), texte_sans_chaine)
+    meta["evenement"] = _valider_evenement(meta.get("evenement"), texte_complet)
+    for champ in ("vainqueur", "perdant", "categorie_poids", "methode"):
+        meta[champ] = _nettoyer_champ(meta.get(champ))
     meta.setdefault("combattants", [])
     meta.setdefault("legendes", {})
-    print(f"    -> {meta.get('vainqueur', '?')} vs {meta.get('perdant', '?')} "
-          f"@ {meta.get('evenement', '?')} ({meta.get('date_combat') or 'date inconnue'})")
+    combattants = [c for c in (meta.get("combattants") or []) if isinstance(c, str) and c.strip()]
+    a = meta.get("vainqueur") or (combattants[0] if len(combattants) >= 1 else "?")
+    b = meta.get("perdant") or (combattants[1] if len(combattants) >= 2 else "?")
+    print(f"    -> {a} vs {b} "
+          f"@ {meta.get('evenement') or 'événement inconnu'} "
+          f"({meta.get('date_combat') or 'date inconnue'})")
     return meta
 
 
@@ -186,6 +263,10 @@ def construire_base_nom(meta, youtube_id):
     vainqueur, perdant = _nom_de_famille(meta.get("vainqueur")), _nom_de_famille(meta.get("perdant"))
     if vainqueur and perdant:
         morceaux.append(f"{_slugifier(vainqueur, 20)}-vs-{_slugifier(perdant, 20)}")
+    else:
+        noms = [_nom_de_famille(c) for c in (meta.get("combattants") or [])[:2] if _nom_de_famille(c)]
+        if len(noms) == 2:
+            morceaux.append(f"{_slugifier(noms[0], 20)}-vs-{_slugifier(noms[1], 20)}")
     if meta.get("methode") and meta["methode"] != VALEUR_INCONNUE:
         morceaux.append(_slugifier(meta["methode"], 15))
     return "_".join(m for m in morceaux if m) or youtube_id or "highlight"
@@ -198,8 +279,11 @@ def ecrire_legende_video(base_nom, chemins_clips, meta):
     """
     chemin_txt = os.path.join(DOSSIER_SORTIE, f"{base_nom}.txt")
     legendes = meta.get("legendes") or {}
-    entete = (f"# {meta.get('vainqueur', VALEUR_INCONNUE)} vs {meta.get('perdant', VALEUR_INCONNUE)}"
-              f" — {meta.get('evenement', VALEUR_INCONNUE)} "
+    combattants = [c for c in (meta.get("combattants") or []) if isinstance(c, str) and c.strip()]
+    a = meta.get("vainqueur") or (combattants[0] if len(combattants) >= 1 else VALEUR_INCONNUE)
+    b = meta.get("perdant") or (combattants[1] if len(combattants) >= 2 else VALEUR_INCONNUE)
+    entete = (f"# {a} vs {b}"
+              f" — {meta.get('evenement') or VALEUR_INCONNUE} "
               f"({meta.get('date_combat') or 'date inconnue'})")
     clips = ", ".join(os.path.basename(c) for c in chemins_clips) or "(aucun)"
     lignes = [entete, f"# Clips : {clips}", ""]
